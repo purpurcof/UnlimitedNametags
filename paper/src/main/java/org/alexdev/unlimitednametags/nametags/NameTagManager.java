@@ -72,6 +72,8 @@ public class NameTagManager implements UntNametagManagerPaper {
     private final NametagPlayerGlowStorage glowStorage;
     private final NametagPlayerOverrideStorage overrideStorage;
     private final Map<UUID, Settings.NameTag> nameTagOverrides;
+    /** Coalesced, non-blocking refresh requests left by tick threads; served by the sweep or an async drain. */
+    private RefreshCoalescer refreshCoalescer;
     private final Map<UUID, Map<Integer, GlowOverride>> sessionGlowOverrides;
     private final Map<UUID, Map<Integer, GlowOverride>> persistentGlowOverrides;
     private final Map<UUID, Map<Integer, DisplayAnimation>> sessionDisplayAnimations;
@@ -118,6 +120,8 @@ public class NameTagManager implements UntNametagManagerPaper {
         this.lastDistanceRefreshTicks = Maps.newConcurrentMap();
         this.distanceRefreshCullingBypassed = Sets.newConcurrentHashSet();
         this.shiftSystemBlocked = Maps.newConcurrentMap();
+        this.refreshCoalescer = new RefreshCoalescer(
+                r -> plugin.getTaskScheduler().runTaskAsynchronously(r), this::drainRefresh);
         this.loadAll();
         this.scaleAttribute = loadScaleAttribute();
     }
@@ -161,8 +165,15 @@ public class NameTagManager implements UntNametagManagerPaper {
                             .map(tag -> paperRow(tag).getOwner())
                             .filter(Objects::nonNull)
                             .distinct()
-                            .filter(owner -> shouldRefreshOwnerThisSweep(owner, nowTick, baseRefreshInterval))
-                            .forEach(owner -> refresh(owner, false));
+                            .forEach(owner -> {
+                                // evaluate both (no short-circuit): the culling clock must advance and a pending request must be consumed
+                                final boolean due = shouldRefreshOwnerThisSweep(owner, nowTick, baseRefreshInterval);
+                                final Boolean requested = refreshCoalescer.consume(owner.getUniqueId());
+                                if (due || requested != null) {
+                                    refreshExisting(owner, Boolean.TRUE.equals(requested));
+                                }
+                            });
+                    refreshCoalescer.prune(this::hasNametagRows);
                 },
                 10, baseRefreshInterval);
         tasks.add(refresh);
@@ -651,8 +662,9 @@ public class NameTagManager implements UntNametagManagerPaper {
     @NotNull
     public Settings.NameTag getEffectiveNametag(@NotNull Player player) {
         final UUID uuid = player.getUniqueId();
-        final Settings.NameTag base = nameTagOverrides.getOrDefault(uuid,
-                plugin.getConfigManager().getSettings().resolveNametag(player::hasPermission));
+        final Settings.NameTag override = nameTagOverrides.get(uuid);
+        final Settings.NameTag base = override != null ? override
+                : plugin.getConfigManager().getSettings().resolveNametag(player::hasPermission);
         final Map<Integer, DisplayAnimation> animationOverrides = mergedDisplayAnimationOverrides(uuid);
         if (animationOverrides.isEmpty()) {
             return base;
@@ -859,13 +871,71 @@ public class NameTagManager implements UntNametagManagerPaper {
         }));
 
     }
-    public synchronized void refresh(@NotNull Player player, boolean force) {
-        final Settings.NameTag nametag = getEffectiveNametag(player);
+    /**
+     * Queues a refresh of {@code owner} without ever blocking on the lifecycle lock. Safe on tick threads.
+     * The request is served by the next sweep, or by an async drain when the owner needs viewer-specific
+     * evaluation (relational groups or per-viewer compact stacking). Requests of stale sessions are ignored.
+     */
+    public void requestRefresh(@NotNull Player owner, boolean force) {
+        final UUID uuid = owner.getUniqueId();
+        if (plugin.getPlayerListener().getPlayer(uuid) != owner) {
+            return;
+        }
+        refreshCoalescer.request(uuid, force, needsViewerSpecificRefresh(owner));
+    }
 
+    /** Coalescer action: resolves the owner's current session by UUID and refreshes existing rows only. */
+    void drainRefresh(@NotNull UUID ownerId, boolean force) {
+        final Player owner = plugin.getPlayerListener().getPlayer(ownerId);
+        if (owner != null) {
+            refreshExisting(owner, force);
+        }
+    }
+
+    synchronized void refreshExisting(@NotNull Player owner, boolean force) {
+        if (plugin.getPlayerListener().getPlayer(owner.getUniqueId()) != owner) {
+            return;
+        }
+        // refresh -> updateLineCount creates rows from nothing with no suppress/hide check; a deferred refresh
+        // must never re-create rows that spectator, /unt hide or a world change just removed.
+        if (!hasNametagRows(owner.getUniqueId())) {
+            return;
+        }
+        refresh(owner, force);
+    }
+
+    /**
+     * True when a freshly shown viewer needs a real refresh soon (not just the next sweep): compact stacking
+     * is computed per viewer, and relational groups render differently per viewer. Cheap: no permission checks
+     * (the owner's override, else every configured nametag, is inspected), safe on tick threads.
+     */
+    private boolean needsViewerSpecificRefresh(@NotNull Player owner) {
+        final Settings settings = plugin.getConfigManager().getSettings();
+        if (settings.getBehavior().isCompactDisplayGroupStack()) {
+            return true;
+        }
+        final Settings.NameTag override = nameTagOverrides.get(owner.getUniqueId());
+        final Collection<Settings.NameTag> candidates = override != null
+                ? List.of(override) : settings.getNameTags().values();
+        for (Settings.NameTag candidate : candidates) {
+            for (Settings.DisplayGroup group : candidate.displayGroups()) {
+                if (plugin.getPlaceholderManager().requiresRelationalEvaluation(group)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public synchronized void refresh(@NotNull Player player, boolean force) {
+        if (plugin.getPlayerListener().getPlayer(player.getUniqueId()) != player) {
+            return; // stale session (quit / rejoin): must not re-create rows
+        }
         if (PacketEvents.getAPI().getPlayerManager().getUser(player) == null) {
             return;
         }
 
+        final Settings.NameTag nametag = getEffectiveNametag(player);
         updateLineCount(player, nametag);
 
         final CopyOnWriteArrayList<PacketNameTag> playerTags = nameTags.get(player.getUniqueId());
@@ -933,6 +1003,7 @@ public class NameTagManager implements UntNametagManagerPaper {
                 if (displayGroup.resolvedDisplayType() == NametagDisplayType.TEXT) {
                     display.text(player, Component.empty());
                 }
+                initRowBase(player, displayGroup, (PacketNameTag) display);
                 display.spawn(player);
 
                 if (isEffectiveShowOwnNametag(player)) {
@@ -1036,6 +1107,28 @@ public class NameTagManager implements UntNametagManagerPaper {
         }
     }
 
+    /**
+     * Base row state that must exist before a row is shown to any viewer: visuals, billboard, the global Y offset
+     * and the view range. Viewers copy the row's metadata when they are shown it, so a row created outside
+     * {@link #addPlayer} (for example by {@link #refresh} while the player was temporarily blocked) would otherwise
+     * be spawned with a zero offset and no view range, and stay that way until {@code /unt reload}.
+     */
+    void initRowBase(@NotNull Player player, @NotNull Settings.DisplayGroup displayGroup, @NotNull PacketNameTag display) {
+        final NametagDisplayType dt = displayGroup.resolvedDisplayType();
+        final Settings.Behavior behavior = plugin.getConfigManager().getSettings().getBehavior();
+        if (dt == NametagDisplayType.TEXT) {
+            display.modifyTextAll(m -> m.setUseDefaultBackground(false));
+        } else {
+            display.syncVisualFromGroup(displayGroup);
+        }
+        display.setBillboard(displayGroup.effectiveBillboard(plugin.getConfigManager().getSettings()));
+        if (dt == NametagDisplayType.TEXT) {
+            applyTextVisualState(display, displayGroup, true);
+        }
+        display.resetOffset(behavior.getYOffset());
+        display.setViewRange(behavior.getViewDistance());
+    }
+
     private void loadDisplay(@NotNull Player player, int groupIndex, @NotNull Component component,
             @NotNull Settings.DisplayGroup displayGroup,
             @NotNull PacketNameTag display,
@@ -1044,20 +1137,10 @@ public class NameTagManager implements UntNametagManagerPaper {
             finishRowCreation(player.getUniqueId());
             final NametagDisplayType dt = displayGroup.resolvedDisplayType();
             if (dt == NametagDisplayType.TEXT) {
-                display.modifyTextAll(m -> m.setUseDefaultBackground(false));
                 paperRow(display).text(player, component);
-            } else {
-                display.syncVisualFromGroup(displayGroup);
             }
-            display.setBillboard(displayGroup.effectiveBillboard(plugin.getConfigManager().getSettings()));
-            if (dt == NametagDisplayType.TEXT) {
-                applyTextVisualState(display, displayGroup, true);
-            }
-
-            display.resetOffset(plugin.getConfigManager().getSettings().getBehavior().getYOffset());
+            initRowBase(player, displayGroup, display);
             display.setHelmetExtraOffset(helmetExtraOffset);
-
-            display.setViewRange(plugin.getConfigManager().getSettings().getBehavior().getViewDistance());
             applyRowGlow(player, groupIndex, display, displayGroup);
 
             if (dt == NametagDisplayType.TEXT) {
@@ -1092,6 +1175,7 @@ public class NameTagManager implements UntNametagManagerPaper {
         if (displayGroup.resolvedDisplayType() == NametagDisplayType.TEXT) {
             neu.text(player, Component.empty());
         }
+        initRowBase(player, displayGroup, (PacketNameTag) neu);
         neu.spawn(player);
         if (isEffectiveShowOwnNametag(player)) {
             neu.showToPlayer(player);
@@ -1200,11 +1284,11 @@ public class NameTagManager implements UntNametagManagerPaper {
 
             for (ResolvedDisplayRow row : rows) {
                 if (!isCompactStackVisible(player, row)) {
-                    row.display().setCompactStackYOffset(hasVisibleRow ? nextYOffset : row.displayGroup().yOffset(), false);
+                    row.display().setCompactStackYOffset(hasVisibleRow ? nextYOffset : row.displayGroup().yOffset() * row.display().getPlayerScale(), false);
                     continue;
                 }
 
-                final float rowYOffset = hasVisibleRow ? nextYOffset : row.displayGroup().yOffset();
+                final float rowYOffset = hasVisibleRow ? nextYOffset : row.displayGroup().yOffset() * row.display().getPlayerScale();
                 row.display().setCompactStackYOffset(rowYOffset, !hasVisibleRow);
                 nextYOffset = rowYOffset + estimateDisplayGroupHeight(row, lineHeight);
                 hasVisibleRow = true;
@@ -1229,11 +1313,10 @@ public class NameTagManager implements UntNametagManagerPaper {
             for (int i = 0; i < rows.size(); i++) {
                 final ResolvedDisplayRow row = rows.get(i);
                 final PacketNameTag display = row.display();
-                final float inc = stackIncreasedOffset(display);
                 final boolean visible = isCompactStackVisibleForViewer(player, viewer, row);
                 final float rowCompactY;
                 final boolean helmetForRow;
-                rowCompactY = hasVisibleRow ? nextYOffset : row.displayGroup().yOffset();
+                rowCompactY = hasVisibleRow ? nextYOffset : row.displayGroup().yOffset() * display.getPlayerScale();
                 if (!visible) {
                     helmetForRow = false;
                 } else {
@@ -1241,7 +1324,7 @@ public class NameTagManager implements UntNametagManagerPaper {
                     nextYOffset = rowCompactY + estimateDisplayGroupHeightForViewer(player, viewer, row, lineHeight);
                     hasVisibleRow = true;
                 }
-                final float baseY = globalYOffset + inc + rowCompactY + (helmetForRow ? helmetExtraOffset : 0f);
+                final float baseY = (globalYOffset + (helmetForRow ? helmetExtraOffset : 0f)) * display.getPlayerScale() + rowCompactY;
                 yByRow.get(i).put(viewer.getUniqueId(), baseY);
             }
         }
@@ -1249,11 +1332,6 @@ public class NameTagManager implements UntNametagManagerPaper {
         for (int i = 0; i < rows.size(); i++) {
             rows.get(i).display().setPerViewerStackBaseY(yByRow.get(i));
         }
-    }
-
-    private static float stackIncreasedOffset(@NotNull PacketNameTag display) {
-        final float sc = display.getScale();
-        return sc > 1f ? sc / 5f : 0f;
     }
 
     private boolean isCompactStackVisibleForViewer(
@@ -1427,7 +1505,9 @@ public class NameTagManager implements UntNametagManagerPaper {
     }
 
     public void showToTrackedPlayers(@NotNull Player player, @NotNull Collection<Player> tracked) {
-        showToTrackedPlayers(player, tracked, true, true);
+        // The owner is only a viewer of their own rows when showing the own nametag is in effect; spawning them
+        // otherwise makes the own tag flash for a few ticks until the next refresh hides it again.
+        showToTrackedPlayers(player, tracked, true, isEffectiveShowOwnNametag(player));
     }
 
     private void replayTrackedViewersAfterCreation(@NotNull Player player) {
@@ -1437,7 +1517,7 @@ public class NameTagManager implements UntNametagManagerPaper {
         showToTrackedPlayers(player, plugin.getTrackerManager().getWhoTracks(player), false, isEffectiveShowOwnNametag(player));
     }
 
-    private void showToTrackedPlayers(@NotNull Player player, @NotNull Collection<Player> tracked, boolean ensureCreated, boolean includeOwner) {
+    void showToTrackedPlayers(@NotNull Player player, @NotNull Collection<Player> tracked, boolean ensureCreated, boolean includeOwner) {
         if (shouldSuppressNametag(player)) {
             removeAllViewers(player);
             return;
@@ -1676,19 +1756,36 @@ public class NameTagManager implements UntNametagManagerPaper {
         return getPacketDisplayByEntityId(id).map(tag -> tag);
     }
 
-    public void updateDisplay(@NotNull Player player, @NotNull Player target) {
-        if (player == target && isEffectiveShowOwnNametag(player)) {
-            showToOwner(player);
-            return;
+    /** Shows {@code target}'s rows to {@code viewer}; returns true when at least one row was shown. */
+    private boolean showRowsTo(@NotNull Player viewer, @NotNull Player target) {
+        if (viewer == target && isEffectiveShowOwnNametag(viewer)) {
+            showToOwner(viewer);
+            return false;
         }
         boolean updated = false;
         for (PaperNametagRow packetNameTag : getPacketDisplays(target)) {
-            packetNameTag.hideFromPlayerSilently(player);
-            packetNameTag.showToPlayer(player);
+            packetNameTag.hideFromPlayerSilently(viewer);
+            packetNameTag.showToPlayer(viewer);
             updated = true;
         }
-        if (updated) {
+        return updated;
+    }
+
+    /** Shows the rows and refreshes {@code target} synchronously (takes the lifecycle lock). */
+    public void updateDisplay(@NotNull Player player, @NotNull Player target) {
+        if (showRowsTo(player, target)) {
             refresh(target, false);
+        }
+    }
+
+    /**
+     * Called from tick threads when {@code viewer} starts tracking {@code target}. Shows the rows and leaves a
+     * coalesced refresh request instead of refreshing: it never blocks on the lifecycle lock. The refresh is
+     * served by the next sweep (or by an async drain for viewer-specific groups).
+     */
+    public void showTrackedDisplay(@NotNull Player viewer, @NotNull Player target) {
+        if (showRowsTo(viewer, target)) {
+            requestRefresh(target, false);
         }
     }
 
@@ -1779,6 +1876,9 @@ public class NameTagManager implements UntNametagManagerPaper {
     }
 
     public synchronized void swapNametag(@NotNull Player player, @NotNull Settings.NameTag nameTag) {
+        if (plugin.getPlayerListener().getPlayer(player.getUniqueId()) != player) {
+            return; // stale session
+        }
         updateLineCount(player, nameTag);
 
         final CopyOnWriteArrayList<PacketNameTag> swapTags = nameTags.get(player.getUniqueId());
